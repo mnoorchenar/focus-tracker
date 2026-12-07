@@ -315,21 +315,74 @@ class App:
             self.tray.title = text
 
     # ---- hotkey ----
-    def register_hotkey(self):
+    @staticmethod
+    def is_bare_windows_key(combo):
+        # A lone Windows key, suppressed, would permanently disable the Start menu
+        return combo.strip().lower() in ("windows", "left windows", "right windows", "win", "cmd", "meta")
+
+    @staticmethod
+    def parse_hotkey(combo):
+        """'shift+windows+f23' -> (MOD_* flags, virtual-key code) for RegisterHotKey."""
+        mods_map = {"ctrl": 0x2, "control": 0x2, "alt": 0x1, "shift": 0x4,
+                    "windows": 0x8, "left windows": 0x8, "right windows": 0x8, "win": 0x8}
+        mods, vk = 0x4000, None  # MOD_NOREPEAT
+        for part in (p.strip().lower() for p in combo.split("+")):
+            if part in mods_map:
+                mods |= mods_map[part]
+            elif len(part) > 1 and part[0] == "f" and part[1:].isdigit() and 1 <= int(part[1:]) <= 24:
+                vk = 0x70 + int(part[1:]) - 1
+            elif len(part) == 1:
+                vk = ctypes.windll.user32.VkKeyScanW(ord(part)) & 0xFF
+            else:
+                codes = keyboard.key_to_scan_codes(part)
+                vk = ctypes.windll.user32.MapVirtualKeyW(codes[0], 3)
+        if not vk:
+            raise ValueError("no main key in hotkey")
+        return mods, vk
+
+    def stop_hotkey(self):
         if self.hotkey_handle is not None:
-            keyboard.remove_hotkey(self.hotkey_handle)
+            thread_id, _ = self.hotkey_handle
+            ctypes.windll.user32.PostThreadMessageW(thread_id, 0x0012, 0, 0)  # WM_QUIT
             self.hotkey_handle = None
+
+    def register_hotkey(self):
+        self.stop_hotkey()
+        if self.is_bare_windows_key(self.hotkey):
+            self.hotkey = "ctrl+alt+f"
+            self.hotkey_var.set(self.hotkey)
+            self.db.set("hotkey", self.hotkey)
         try:
-            # suppress=True keeps Windows from also acting on it (e.g. launching Copilot)
-            self.hotkey_handle = keyboard.add_hotkey(
-                self.hotkey, lambda: self.root.after(0, self.toggle), suppress=True)
-        except (ValueError, KeyError) as e:
+            mods, vk = self.parse_hotkey(self.hotkey)
+        except (ValueError, KeyError, IndexError) as e:
             messagebox.showerror("Hotkey", f"Cannot use hotkey '{self.hotkey}': {e}", parent=self.root)
+            return
+        ready = threading.Event()
+        result = {}
+
+        def loop():
+            user32 = ctypes.windll.user32
+            result["tid"] = ctypes.windll.kernel32.GetCurrentThreadId()
+            result["ok"] = bool(user32.RegisterHotKey(None, 1, mods, vk))
+            ready.set()
+            if not result["ok"]:
+                return
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    self.root.after(0, self.toggle)
+            user32.UnregisterHotKey(None, 1)
+
+        threading.Thread(target=loop, daemon=True).start()
+        ready.wait(2)
+        if result.get("ok"):
+            self.hotkey_handle = (result["tid"], None)
+        else:
+            messagebox.showerror("Hotkey", f"Windows would not register '{self.hotkey}' (already in use?).",
+                                 parent=self.root)
 
     def capture_hotkey(self):
-        if self.hotkey_handle is not None:
-            keyboard.remove_hotkey(self.hotkey_handle)
-            self.hotkey_handle = None
+        self.stop_hotkey()
         win = tk.Toplevel(self.root)
         win.title("Set hotkey")
         win.attributes("-topmost", True)
@@ -346,7 +399,7 @@ class App:
 
         def done(combo):
             win.destroy()
-            if combo:
+            if combo and not self.is_bare_windows_key(combo):
                 self.hotkey = combo
                 self.hotkey_var.set(combo)
                 self.db.set("hotkey", combo)
@@ -379,7 +432,7 @@ class App:
         self.pause()
         self.save_window_state()
         self.tray.stop()
-        keyboard.unhook_all()
+        self.stop_hotkey()
         self.root.destroy()
 
     def run(self):
